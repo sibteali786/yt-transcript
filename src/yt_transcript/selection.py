@@ -30,9 +30,17 @@ class LanguageUnavailableError(Exception):
 
 
 def _best_format(tracks: list[dict]) -> dict:
-    for track in tracks:
-        if track.get("ext") == "vtt":
-            return track
+    # Some videos offer both a direct .vtt file and a segmented m3u8 playlist
+    # of .vtt chunks (protocol "m3u8_native"). We want the direct file: a
+    # single request that returns the actual captions, not a manifest.
+    direct_vtt = [t for t in tracks if t.get("ext") == "vtt" and t.get("protocol") != "m3u8_native"]
+    if direct_vtt:
+        return direct_vtt[0]
+
+    any_vtt = [t for t in tracks if t.get("ext") == "vtt"]
+    if any_vtt:
+        return any_vtt[0]
+
     return tracks[0]
 
 

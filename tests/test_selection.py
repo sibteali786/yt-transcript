@@ -25,6 +25,18 @@ def test_prefers_vtt_ext_when_multiple_formats_offered():
     assert track.url == "vtt-en"
 
 
+def test_prefers_direct_vtt_over_segmented_m3u8_vtt():
+    subtitles = {
+        "en": [
+            {"ext": "vtt", "protocol": "m3u8_native", "url": "m3u8-playlist"},
+            {"ext": "json3", "url": "json3-en"},
+            {"ext": "vtt", "url": "direct-vtt-en"},
+        ]
+    }
+    track = select_track(subtitles, {}, "en")
+    assert track.url == "direct-vtt-en"
+
+
 def test_raises_language_unavailable_listing_available_languages():
     subtitles = {"es": [{"ext": "vtt", "url": "manual-es"}]}
     automatic_captions = {"fr": [{"ext": "vtt", "url": "auto-fr"}]}
