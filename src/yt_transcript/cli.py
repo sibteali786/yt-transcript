@@ -4,7 +4,7 @@ import urllib.request
 
 import yt_dlp
 
-from yt_transcript.parsing import PlaylistNotSupportedError, extract_video_id
+from yt_transcript.parsing import resolve_url
 from yt_transcript.selection import (
     CaptionSource,
     LanguageUnavailableError,
@@ -14,16 +14,29 @@ from yt_transcript.selection import (
 from yt_transcript.vtt import clean_vtt
 
 
-def _extract_info(video_id: str) -> dict:
+class IsPlaylistError(Exception):
+    """Raised when the URL identifies a playlist rather than a single video."""
+
+
+def _extract_info(url: str) -> dict:
     opts = {
         "skip_download": True,
         "writesubtitles": True,
         "writeautomaticsub": True,
         "quiet": True,
         "no_warnings": True,
+        # A "watch?v=X&list=Y" URL names one video, not a playlist request;
+        # without this yt-dlp resolves the whole (sometimes huge/endless) list.
+        "noplaylist": True,
     }
     with yt_dlp.YoutubeDL(opts) as ydl:
-        return ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
+        # Cheap preliminary probe (process=False): identifies whether the URL
+        # is a playlist without yet resolving every entry in it, which for a
+        # genuine playlist URL can be slow or unbounded.
+        preliminary = ydl.extract_info(url, download=False, process=False)
+        if preliminary.get("_type") == "playlist":
+            raise IsPlaylistError()
+        return ydl.process_ie_result(preliminary, download=False)
 
 
 def _fetch_vtt(url: str) -> str:
@@ -33,9 +46,10 @@ def _fetch_vtt(url: str) -> str:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="yt-transcript", description="Fetch a YouTube video's transcript as plain text."
+        prog="yt-transcript",
+        description="Fetch a video's transcript as plain text (YouTube, Vimeo, and any other site yt-dlp supports).",
     )
-    parser.add_argument("url_or_id", help="YouTube video URL or bare video ID")
+    parser.add_argument("url_or_id", help="Video URL, or a bare YouTube video ID")
     parser.add_argument("--lang", default="en", help="Caption language code (default: en)")
     parser.add_argument("--output", "-o", help="Write transcript to this file instead of stdout")
     parser.add_argument(
@@ -50,16 +64,23 @@ def main() -> None:
     parser = _build_parser()
     args = parser.parse_args()
 
-    try:
-        video_id = extract_video_id(args.url_or_id)
-    except (PlaylistNotSupportedError, ValueError) as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    url = resolve_url(args.url_or_id)
 
     try:
-        info = _extract_info(video_id)
-    except yt_dlp.utils.DownloadError as e:
+        info = _extract_info(url)
+    except IsPlaylistError:
+        print(
+            "Error: this looks like a playlist URL; pass a single video URL instead.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    except yt_dlp.utils.YoutubeDLError as e:
         print(f"Error: could not fetch video info: {e}", file=sys.stderr)
+        sys.exit(1)
+    except Exception as e:
+        # yt-dlp's site-specific extractors sometimes raise raw exceptions
+        # (not YoutubeDLError) when a platform's page layout changes.
+        print(f"Error: could not fetch video info ({e})", file=sys.stderr)
         sys.exit(1)
 
     subtitles = info.get("subtitles") or {}
