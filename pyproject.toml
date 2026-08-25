@@ -1,8 +1,9 @@
 [project]
 name = "yt-transcript"
 version = "0.1.0"
-description = "Add your description here"
+description = "Fetch a video's transcript as plain text from the shell (YouTube and any other site yt-dlp supports)."
 readme = "README.md"
+license = "MIT"
 authors = [
     { name = "Syed_Sibteali_Baqar", email = "sibteali786@gmail.com" }
 ]
