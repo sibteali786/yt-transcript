@@ -7,8 +7,9 @@ license = "MIT"
 authors = [
     { name = "Syed_Sibteali_Baqar", email = "sibteali786@gmail.com" }
 ]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
+    "faster-whisper>=1.2.1",
     "yt-dlp>=2026.8.19",
 ]
 
