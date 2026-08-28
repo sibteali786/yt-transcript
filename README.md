@@ -15,7 +15,7 @@ Works with YouTube and any other site [yt-dlp](https://github.com/yt-dlp/yt-dlp)
 
 ## Installation
 
-Requires [`uv`](https://docs.astral.sh/uv/) (a fast Python package/tool manager) and Python 3.10+.
+Requires [`uv`](https://docs.astral.sh/uv/) (a fast Python package/tool manager) and Python 3.11+ (required by the `faster-whisper` speech-to-text dependency).
 
 ### macOS
 
@@ -79,7 +79,7 @@ uv tool upgrade yt-transcript
 ## Usage
 
 ```bash
-yt-transcript <url-or-video-id> [--lang LANG] [--output FILE] [--list-langs]
+yt-transcript <url-or-video-id-or-local-file> [--lang LANG] [--output FILE] [--list-langs] [--transcribe] [--model MODEL] [--device DEVICE]
 ```
 
 ### Examples
@@ -136,9 +136,10 @@ Speech-to-text runs entirely locally via [`faster-whisper`](https://github.com/S
 ```
 $ yt-transcript --help
 usage: yt-transcript [-h] [--lang LANG] [--output OUTPUT] [--list-langs]
-                      [--transcribe] [--model {tiny,base,small,medium,large-v3}]
-                      [--device {auto,cpu,cuda}]
-                      url_or_id
+                     [--transcribe]
+                     [--model {tiny,base,small,medium,large-v3}]
+                     [--device {auto,cpu,cuda}]
+                     url_or_id
 
 Fetch a video's transcript as plain text (YouTube, Vimeo, and any other site
 yt-dlp supports), or generate one via speech-to-text from a local file or URL.
@@ -149,10 +150,12 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  --lang LANG           Language code (default: 'en' for captions,
-                        auto-detect for speech-to-text)
-  --output, -o OUTPUT   Write transcript to this file instead of stdout
-  --list-langs          List available caption languages for the video and exit
+  --lang LANG           Language code (default: 'en' for captions, auto-detect
+                        for speech-to-text)
+  --output OUTPUT, -o OUTPUT
+                        Write transcript to this file instead of stdout
+  --list-langs          List available caption languages for the video and
+                        exit
   --transcribe          Fall back to speech-to-text if no captions are
                         available for a remote video
   --model {tiny,base,small,medium,large-v3}
