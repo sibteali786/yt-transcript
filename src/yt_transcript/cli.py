@@ -1,11 +1,16 @@
 import argparse
+import re
+import socket
 import sys
 import tempfile
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
 import yt_dlp
 
+from yt_transcript.clipboard import copy_to_clipboard
 from yt_transcript.parsing import resolve_url
 from yt_transcript.selection import (
     CaptionSource,
@@ -16,9 +21,90 @@ from yt_transcript.selection import (
 from yt_transcript.transcribe import TranscribeOptions, transcribe_audio
 from yt_transcript.vtt import clean_vtt
 
+# Per-attempt network timeout, and how many times to retry a timed-out or
+# transiently-failed network call before giving up.
+NETWORK_TIMEOUT = 15
+MAX_RETRIES = 3
+RETRY_BASE_DELAY = 2.0
+
+# Exceptions that indicate a transient/network problem worth retrying, as
+# opposed to e.g. a 404 or an invalid URL, which won't fix itself on retry.
+_RETRYABLE_ERRORS = (
+    socket.timeout,
+    TimeoutError,
+    urllib.error.URLError,
+    yt_dlp.utils.DownloadError,
+)
+
 
 class IsPlaylistError(Exception):
     """Raised when the URL identifies a playlist rather than a single video."""
+
+
+class NetworkError(Exception):
+    """Raised after all retries on a network call are exhausted."""
+
+
+# Patterns that indicate no working network connection at all, mapped to a
+# single friendly message instead of the raw OS-level error text.
+_DNS_FAILURE_RE = re.compile(
+    r"Name or service not known|Temporary failure in name resolution"
+    r"|getaddrinfo failed|nodename nor servname provided",
+    re.IGNORECASE,
+)
+
+
+def _clean_error(e: Exception) -> str:
+    """Reduce a yt-dlp/urllib exception to a short, user-facing message."""
+    text = str(e)
+    if _DNS_FAILURE_RE.search(text):
+        return "no internet connection detected"
+    if isinstance(e, (socket.timeout, TimeoutError)):
+        return "the connection timed out"
+    # yt-dlp errors look like "ERROR: [youtube] <id>: <message> (caused by ...)".
+    text = re.sub(r"^ERROR:\s*(\[\w+\]\s*[\w-]+:\s*)?", "", text)
+    text = re.sub(r"\s*\(caused by.*\)$", "", text)
+    return text.strip()
+
+
+class _QuietLogger:
+    """Swallows yt-dlp's own stderr error/warning printing.
+
+    We surface failures ourselves (via _with_retry / _clean_error), so
+    letting yt-dlp print its raw, multi-line error text as well is just
+    noise and duplication for the user.
+    """
+
+    def debug(self, msg):
+        pass
+
+    def warning(self, msg):
+        pass
+
+    def error(self, msg):
+        pass
+
+
+def _with_retry(func, description: str):
+    """Run func() with exponential-backoff retries on transient network errors."""
+    last_clean = ""
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            return func()
+        except _RETRYABLE_ERRORS as e:
+            last_clean = _clean_error(e)
+            if attempt == MAX_RETRIES:
+                raise NetworkError(
+                    f"{description} failed ({last_clean}) after {MAX_RETRIES} "
+                    "attempts. Check your internet connection and try again."
+                ) from e
+            delay = RETRY_BASE_DELAY * (2 ** (attempt - 1))
+            print(
+                f"Warning: {description} failed ({last_clean}), "
+                f"retrying in {delay:.0f}s (attempt {attempt}/{MAX_RETRIES})...",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
 
 
 def _extract_info(url: str) -> dict:
@@ -31,28 +117,77 @@ def _extract_info(url: str) -> dict:
         # A "watch?v=X&list=Y" URL names one video, not a playlist request;
         # without this yt-dlp resolves the whole (sometimes huge/endless) list.
         "noplaylist": True,
+        "socket_timeout": NETWORK_TIMEOUT,
+        "logger": _QuietLogger(),
     }
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        # Cheap preliminary probe (process=False): identifies whether the URL
-        # is a playlist without yet resolving every entry in it, which for a
-        # genuine playlist URL can be slow or unbounded.
-        preliminary = ydl.extract_info(url, download=False, process=False)
-        if preliminary.get("_type") == "playlist":
-            raise IsPlaylistError()
-        return ydl.process_ie_result(preliminary, download=False)
+
+    def _do_extract():
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            # Cheap preliminary probe (process=False): identifies whether the
+            # URL is a playlist without yet resolving every entry in it,
+            # which for a genuine playlist URL can be slow or unbounded.
+            preliminary = ydl.extract_info(url, download=False, process=False)
+            if preliminary.get("_type") == "playlist":
+                raise IsPlaylistError()
+            return ydl.process_ie_result(preliminary, download=False)
+
+    return _with_retry(_do_extract, "fetching video info")
 
 
 def _fetch_vtt(url: str) -> str:
-    with urllib.request.urlopen(url) as response:
-        return response.read().decode("utf-8")
+    def _do_fetch():
+        with urllib.request.urlopen(url, timeout=NETWORK_TIMEOUT) as response:
+            return response.read().decode("utf-8")
+
+    return _with_retry(_do_fetch, "fetching captions")
 
 
-def _write_transcript(transcript: str, output: str | None) -> None:
+_PREVIEW_CHARS = 300
+
+
+def _summarize(transcript: str, clipboard_ok: bool) -> str:
+    chars = len(transcript)
+    words = len(transcript.split())
+    lines = transcript.count("\n") + 1 if transcript else 0
+    preview = transcript[:_PREVIEW_CHARS].rstrip()
+    truncated = "..." if chars > _PREVIEW_CHARS else ""
+    clipboard_note = (
+        "full transcript copied to clipboard"
+        if clipboard_ok
+        else "no clipboard tool found, run with --full or -o to get the full text"
+    )
+    return (
+        f"{preview}{truncated}\n\n"
+        f"[{chars} characters, {words} words, {lines} lines — {clipboard_note}]"
+    )
+
+
+def _write_transcript(
+    transcript: str, output: str | None, full: bool = False
+) -> None:
+    clipboard_ok = copy_to_clipboard(transcript)
+
     if output:
         with open(output, "w") as f:
             f.write(transcript + "\n")
-    else:
+    elif full:
         print(transcript)
+    else:
+        print(_summarize(transcript, clipboard_ok))
+
+
+def _download_progress_hook(d: dict) -> None:
+    if d["status"] == "downloading":
+        total = d.get("total_bytes") or d.get("total_bytes_estimate")
+        downloaded = d.get("downloaded_bytes", 0)
+        if total:
+            pct = downloaded / total * 100
+            print(f"\rDownloading audio... {pct:5.1f}%", end="", file=sys.stderr)
+        else:
+            mb = downloaded / (1024 * 1024)
+            print(f"\rDownloading audio... {mb:.1f} MB", end="", file=sys.stderr)
+    elif d["status"] == "finished":
+        print("\rDownloading audio... done.", file=sys.stderr)
 
 
 def _transcribe_remote(url: str, options: TranscribeOptions) -> str:
@@ -64,10 +199,17 @@ def _transcribe_remote(url: str, options: TranscribeOptions) -> str:
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
+            "socket_timeout": NETWORK_TIMEOUT,
+            "progress_hooks": [_download_progress_hook],
+            "logger": _QuietLogger(),
         }
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            audio_path = ydl.prepare_filename(info)
+
+        def _do_download():
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                return ydl.prepare_filename(info)
+
+        audio_path = _with_retry(_do_download, "downloading audio")
         return transcribe_audio(audio_path, options)
 
 
@@ -87,6 +229,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--output", "-o", help="Write transcript to this file instead of stdout"
+    )
+    parser.add_argument(
+        "--full",
+        action="store_true",
+        help="Print the full transcript to stdout instead of a preview + summary",
     )
     parser.add_argument(
         "--list-langs",
@@ -123,7 +270,7 @@ def main() -> None:
     local_path = Path(args.url_or_id)
     if local_path.is_file():
         transcript = transcribe_audio(str(local_path), transcribe_options)
-        _write_transcript(transcript, args.output)
+        _write_transcript(transcript, args.output, args.full)
         return
 
     url = resolve_url(args.url_or_id)
@@ -136,13 +283,16 @@ def main() -> None:
             file=sys.stderr,
         )
         sys.exit(1)
+    except NetworkError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
     except yt_dlp.utils.YoutubeDLError as e:
-        print(f"Error: could not fetch video info: {e}", file=sys.stderr)
+        print(f"Error: could not fetch video info ({_clean_error(e)})", file=sys.stderr)
         sys.exit(1)
     except Exception as e:
         # yt-dlp's site-specific extractors sometimes raise raw exceptions
         # (not YoutubeDLError) when a platform's page layout changes.
-        print(f"Error: could not fetch video info ({e})", file=sys.stderr)
+        print(f"Error: could not fetch video info ({_clean_error(e)})", file=sys.stderr)
         sys.exit(1)
 
     subtitles = info.get("subtitles") or {}
@@ -163,8 +313,12 @@ def main() -> None:
         track = select_track(subtitles, automatic_captions, caption_lang)
     except NoCaptionsError:
         if args.transcribe:
-            transcript = _transcribe_remote(url, transcribe_options)
-            _write_transcript(transcript, args.output)
+            try:
+                transcript = _transcribe_remote(url, transcribe_options)
+            except NetworkError as e:
+                print(f"Error: {e}", file=sys.stderr)
+                sys.exit(1)
+            _write_transcript(transcript, args.output, args.full)
             return
         print(
             "Error: no captions available for this video "
@@ -181,10 +335,14 @@ def main() -> None:
     )
     print(f"Using {source_label} captions ({caption_lang})", file=sys.stderr)
 
-    raw_vtt = _fetch_vtt(track.url)
+    try:
+        raw_vtt = _fetch_vtt(track.url)
+    except NetworkError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
     transcript = clean_vtt(raw_vtt)
 
-    _write_transcript(transcript, args.output)
+    _write_transcript(transcript, args.output, args.full)
 
 
 if __name__ == "__main__":
