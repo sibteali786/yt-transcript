@@ -18,6 +18,7 @@ from yt_transcript.selection import (
     NoCaptionsError,
     select_track,
 )
+from yt_transcript.spinner import Spinner
 from yt_transcript.transcribe import TranscribeOptions, transcribe_audio
 from yt_transcript.vtt import clean_vtt
 
@@ -86,11 +87,16 @@ class _QuietLogger:
 
 
 def _with_retry(func, description: str):
-    """Run func() with exponential-backoff retries on transient network errors."""
+    """Run func() with exponential-backoff retries on transient network errors.
+
+    Shows a spinner with elapsed time while each attempt is in flight, so a
+    slow-but-not-yet-failed call still gives the user visible feedback.
+    """
     last_clean = ""
     for attempt in range(1, MAX_RETRIES + 1):
         try:
-            return func()
+            with Spinner(description.capitalize() + "..."):
+                return func()
         except _RETRYABLE_ERRORS as e:
             last_clean = _clean_error(e)
             if attempt == MAX_RETRIES:
